@@ -1,4 +1,4 @@
-l"""bot.py — Telegram UI for Netflix Checker v8.2."""
+"""bot.py — Telegram UI for Netflix Checker v8.2."""
 
 import asyncio
 import contextlib
@@ -54,7 +54,7 @@ from checker import (
 # ==================== CONFIG ================================
 # ============================================================
 
-TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "8715756346:AAHXSSsgz2MYp8PhaZY88NUpbwfqgRxvLDA").strip()
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 
 # Empty string / unset = ALL USERS ALLOWED
 # Set e.g. "123456789" to restrict to specific user IDs
