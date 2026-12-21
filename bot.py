@@ -44,6 +44,8 @@ from checker import (
     format_clean_cookie,
     format_netscape_cookie,
     init_db,
+    is_proxy_list_text,
+    parse_proxies_from_text,
     parse_proxy,
     save_hit_db,
     split_cookies_from_text,
@@ -56,8 +58,7 @@ from checker import (
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 
-# Empty string / unset = ALL USERS ALLOWED
-# Set e.g. "123456789" to restrict to specific user IDs
+# Empty = ALL USERS ALLOWED
 ALLOWED_USER_IDS = {
     int(x)
     for x in os.environ.get("ALLOWED_USER_IDS", "").replace(" ", "").split(",")
@@ -198,9 +199,9 @@ def restricted(func):
         m = update.effective_message
         if not u or not c:
             return
-        if c.type != "private":
+        if c.type not in ("private", "group", "supergroup"):
             if m:
-                await m.reply_text("💬 This bot works in private chat only.")
+                await m.reply_text("💬 Unsupported chat type.")
             return
         if ALLOWED_USER_IDS and u.id not in ALLOWED_USER_IDS:
             if m:
@@ -596,14 +597,13 @@ def main_menu_text() -> str:
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         "📁 <b>Send a .txt / .json / .zip file</b> with cookies\n"
         "📋 <b>Paste cookies</b> directly\n"
+        "🌐 <b>Paste proxy list</b> directly to test & load\n"
         "💬 Or reply to a message with /check\n\n"
         "<b>Supported formats</b>\n"
-        "• Single cookie\n"
-        "• One-per-line .txt\n"
+        "• Single cookie / one-per-line .txt\n"
         "• Combo email:pass|cookie\n"
-        "• Netscape cookie file\n"
-        "• JSON array (multi-account)\n"
-        "• ZIP of .txt / .json\n\n"
+        "• Netscape / JSON multi-account / ZIP\n"
+        "• HTTP, SOCKS4, SOCKS5 proxies\n\n"
         f"⚙️ Workers: <b>{ST.default_threads}</b>  ·  "
         f"Retries: <b>{ST.default_retries}</b>  ·  "
         f"Proxies: <b>{len(ST.proxy_pool) or 'direct'}</b>\n\n"
@@ -751,6 +751,29 @@ async def _test_proxies_parallel(proxies):
     ]
 
 
+async def _handle_proxy_text(update, ctx, raw: str, merge: bool = True):
+    msg = update.effective_message
+    proxies = parse_proxies_from_text(raw)
+    if not proxies:
+        await msg.reply_text("❌ No valid proxies found.")
+        return
+    status = await msg.reply_text(
+        f"⏳ Testing <b>{len(proxies)}</b> proxies…",
+        parse_mode=ParseMode.HTML,
+    )
+    working = await _test_proxies_parallel(proxies)
+    if merge:
+        ST.proxy_pool.add_working(working)
+    else:
+        ST.proxy_pool.set_working(working)
+    await status.edit_text(
+        f"✅ <b>{len(working)}</b>/{len(proxies)} alive and loaded\n"
+        f"🚫 Failed: {len(proxies) - len(working)}\n"
+        f"🌐 Total active: <b>{len(ST.proxy_pool)}</b>",
+        parse_mode=ParseMode.HTML,
+    )
+
+
 @restricted
 async def cmd_proxies(update, ctx):
     msg = update.effective_message
@@ -764,10 +787,13 @@ async def cmd_proxies(update, ctx):
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 "⚠️ <b>No proxies configured</b>\n"
                 "All checks will go direct.\n\n"
-                "<b>Commands</b>\n"
-                "<code>/proxies add &lt;list&gt;</code> — or reply to file\n"
-                "<code>/proxies test</code> — retest alive\n"
-                "<code>/proxies clear</code> — remove all",
+                "<b>How to load</b>\n"
+                "• Paste a proxy list directly in chat\n"
+                "• <code>/proxies add &lt;list&gt;</code>\n"
+                "• Reply to proxy text/file with <code>/proxies add</code>\n"
+                "• <code>/proxies test</code> — retest\n"
+                "• <code>/proxies clear</code> — remove all\n\n"
+                "Supported: <code>http://</code>, <code>socks4://</code>, <code>socks5://</code>, <code>ip:port:user:pass</code>",
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -784,20 +810,20 @@ async def cmd_proxies(update, ctx):
     sub = args[0].lower()
 
     if sub == "clear":
-        ST.proxy_pool = ProxyPool()
+        ST.proxy_pool.clear()
         await msg.reply_text("🧹 Proxies cleared.")
         return
 
     if sub == "test":
-        alive = ST.proxy_pool.get_alive_proxies()
-        if not alive:
+        all_p = ST.proxy_pool.get_all_proxies()
+        if not all_p:
             await msg.reply_text("No proxies to test.")
             return
-        await msg.reply_text(f"⏳ Testing {len(alive)} proxies…")
-        working = await _test_proxies_parallel(alive)
+        await msg.reply_text(f"⏳ Retesting {len(all_p)} proxies…")
+        working = await _test_proxies_parallel(all_p)
         ST.proxy_pool.set_working(working)
         await msg.reply_text(
-            f"✅ <b>{len(working)}</b>/{len(alive)} alive.",
+            f"✅ <b>{len(working)}</b>/{len(all_p)} alive.",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -806,44 +832,12 @@ async def cmd_proxies(update, ctx):
         raw = " ".join(args[1:]) if len(args) > 1 else ""
         if not raw and msg.reply_to_message:
             raw = await extract_text(msg.reply_to_message) or ""
-        proxies = [
-            p.strip()
-            for line in (raw or "").splitlines()
-            for p in line.split(",")
-            if p.strip()
-        ]
-        proxies = [p for p in proxies if parse_proxy(p)]
-        if not proxies:
-            await msg.reply_text("❌ No valid proxies found.")
-            return
-        await msg.reply_text(f"⏳ Testing {len(proxies)} proxies…")
-        working = await _test_proxies_parallel(proxies)
-        ST.proxy_pool.set_working(working)
-        await msg.reply_text(
-            f"✅ <b>{len(working)}</b>/{len(proxies)} alive\n"
-            f"🚫 Failed: {len(proxies) - len(working)}",
-            parse_mode=ParseMode.HTML,
-        )
+        await _handle_proxy_text(update, ctx, raw, merge=True)
         return
 
-    proxies = [
-        p.strip()
-        for line in " ".join(args).splitlines()
-        for p in line.split(",")
-        if p.strip()
-    ]
-    proxies = [p for p in proxies if parse_proxy(p)]
-    if not proxies:
-        await msg.reply_text(
-            "Unknown subcommand. Try /proxies add|test|clear"
-        )
-        return
-    await msg.reply_text(f"⏳ Testing {len(proxies)} proxies…")
-    working = await _test_proxies_parallel(proxies)
-    ST.proxy_pool.set_working(working)
-    await msg.reply_text(
-        f"✅ {len(working)}/{len(proxies)} alive."
-    )
+    # fallback: treat all args as proxy list (splits spaces/newlines/commas)
+    raw = " ".join(args)
+    await _handle_proxy_text(update, ctx, raw, merge=True)
 
 # ============================================================
 # ==================== HITS ==================================
@@ -1235,39 +1229,7 @@ async def menu_check(update, ctx):
 
 
 async def menu_proxies(update, ctx):
-    alive = ST.proxy_pool.get_alive_proxies()
-    lines = [
-        "🌐 <b>Proxies</b>",
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━",
-        "",
-    ]
-    if alive:
-        lines.append(
-            f"📊 <b>{len(alive)}</b> alive / {ST.proxy_pool.initial_total} loaded"
-        )
-        lines.append(f"🚫 {ST.proxy_pool.killed_count} killed")
-        lines.append("")
-        lines.append("<b>Active</b>")
-        for p in alive[:10]:
-            lines.append(f"• <code>{esc(p)}</code>")
-        if len(alive) > 10:
-            lines.append(f"<i>… {len(alive) - 10} more</i>")
-    else:
-        lines.append("⚠️ <b>No proxies configured</b>")
-        lines.append("All checks will go direct.")
-    lines.extend(
-        [
-            "",
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━",
-            "<b>Commands</b>",
-            "<code>/proxies add &lt;list&gt;</code> — reply to file",
-            "<code>/proxies test</code> — retest",
-            "<code>/proxies clear</code> — remove all",
-        ]
-    )
-    await update.effective_message.reply_text(
-        "\n".join(lines), parse_mode=ParseMode.HTML
-    )
+    await cmd_proxies(update, ctx)
 
 
 async def menu_settings(update, ctx):
@@ -1324,6 +1286,9 @@ async def handle_document(update, ctx):
             "Send <code>.txt</code>, <code>.json</code>, or <code>.zip</code> (under 50 MB).",
             parse_mode=ParseMode.HTML,
         )
+        return
+    if is_proxy_list_text(text):
+        await _handle_proxy_text(update, ctx, text, merge=True)
         return
     cookies = parse_cookie_input(text)
     if not cookies:
@@ -1389,7 +1354,12 @@ async def handle_text(update, ctx):
                 await _run_pw(update, ctx, flow["hit"], flow["old"], text)
                 return
 
-    # 3. Cookie input
+    # 3. Proxy list direct paste
+    if is_proxy_list_text(text):
+        await _handle_proxy_text(update, ctx, text, merge=True)
+        return
+
+    # 4. Cookie input
     looks_like_cookie = (
         "NetflixId=" in text
         or "nfvdid=" in text
