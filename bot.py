@@ -52,7 +52,7 @@ from checker import (
 )
 
 # ===== CONFIG =====
-TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "8715756346:AAHXSSsgz2MYp8PhaZY88NUpbwfqgRxvLDA").strip()
 ALLOWED_USER_IDS = {
     int(x)
     for x in os.environ.get("ALLOWED_USER_IDS", "").replace(" ", "").split(",")
