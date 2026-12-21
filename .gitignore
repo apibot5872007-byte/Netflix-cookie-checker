@@ -1,0 +1,6 @@
+.env
+data/
+*.db
+__pycache__/
+.venv/
+checkpoint_*.json
