@@ -9,7 +9,6 @@ import threading
 import time
 import zipfile
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
@@ -38,7 +37,11 @@ TV_ACTIVATION_URLS = [
     "https://www.netflix.com/account/tv/activate",
     "https://www.netflix.com/tv8",
 ]
-PROXY_TEST_URLS = [("https://www.netflix.com/robots.txt", None)]
+PROXY_TEST_URLS = [
+    ("https://www.netflix.com/robots.txt", None),
+    ("https://api.ipify.org?format=json", None),
+    ("http://httpbin.org/ip", None),
+]
 CONNECT_TIMEOUT = 10
 READ_TIMEOUT = 20
 PROXY_TIMEOUT = 10
@@ -512,9 +515,7 @@ def _extract_profiles_list(html_text: str):
     html_decoded = _decode_js_hex(html_text)
     names = []
     seen = set()
-    for m in re.finditer(
-        r'"profileName"\s*:\s*"([^"]{1,60})"', html_decoded
-    ):
+    for m in re.finditer(r'"profileName"\s*:\s*"([^"]{1,60})"', html_decoded):
         name = m.group(1).strip()
         if name and name not in seen:
             seen.add(name)
@@ -561,21 +562,13 @@ def parse_json_cookies(text: str) -> dict:
         data = json.loads(text)
         if isinstance(data, list):
             for item in data:
-                if (
-                    isinstance(item, dict)
-                    and "name" in item
-                    and "value" in item
-                ):
+                if isinstance(item, dict) and "name" in item and "value" in item:
                     cookies[item["name"]] = item["value"]
         elif isinstance(data, dict):
             inner = data.get("cookies")
             if isinstance(inner, list):
                 for item in inner:
-                    if (
-                        isinstance(item, dict)
-                        and "name" in item
-                        and "value" in item
-                    ):
+                    if isinstance(item, dict) and "name" in item and "value" in item:
                         cookies[item["name"]] = item["value"]
             elif isinstance(inner, dict):
                 cookies.update(inner)
@@ -681,9 +674,7 @@ def split_json_cookies(text: str) -> list:
         return [text]
     if not isinstance(data, list) or not data:
         return [text]
-    if all(
-        isinstance(x, dict) and "name" in x and "value" in x for x in data
-    ):
+    if all(isinstance(x, dict) and "name" in x and "value" in x for x in data):
         return [text]
     if all(isinstance(x, dict) for x in data):
         out = []
@@ -773,10 +764,19 @@ def parse_proxy(p: str):
     p = (p or "").strip()
     if not p:
         return None
+    if any(ch.isspace() for ch in p):
+        return None
     if "://" in p:
+        scheme, rest = p.split("://", 1)
+        scheme = scheme.lower()
+        if scheme == "socks5":
+            p = f"socks5h://{rest}"
+        elif scheme == "socks4":
+            p = f"socks4a://{rest}"
         return {"http": p, "https": p}
     if "@" in p:
-        return {"http": f"http://{p}", "https": f"http://{p}"}
+        u = f"http://{p}"
+        return {"http": u, "https": u}
     parts = p.split(":")
     if len(parts) == 2 and parts[1].isdigit():
         u = f"http://{parts[0]}:{parts[1]}"
@@ -786,6 +786,30 @@ def parse_proxy(p: str):
         u = f"http://{user}:{password}@{host}:{port}"
         return {"http": u, "https": u}
     return None
+
+
+def parse_proxies_from_text(text: str) -> list:
+    out, seen = [], set()
+    for token in re.split(r"[\s,]+", (text or "").strip()):
+        p = token.strip()
+        if p and p not in seen and parse_proxy(p):
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def is_proxy_list_text(text: str) -> bool:
+    text = (text or "").strip()
+    if not text:
+        return False
+    low = text.lower()
+    if "netflixid" in low or "nfvdid" in low:
+        return False
+    tokens = [t for t in re.split(r"[\s,]+", text) if t]
+    if not tokens:
+        return False
+    good = sum(1 for t in tokens if parse_proxy(t))
+    return good >= 1 and good >= int(len(tokens) * 0.6)
 
 
 def check_proxy(proxy_str: str):
@@ -802,7 +826,7 @@ def check_proxy(proxy_str: str):
             )
             elapsed = (time.time() - t0) * 1000
             sess.close()
-            if r.status_code == 200:
+            if r.status_code in (200, 204):
                 return True, "OK", elapsed
         except Exception:
             continue
@@ -823,6 +847,18 @@ class ProxyPool:
                 {"url": p, "latency": l} for p, l in working_list
             ]
             self._proxies.sort(key=lambda x: x["latency"])
+            self.initial_total = len(self._proxies)
+            self._cooldowns.clear()
+            self.killed_count = 0
+
+    def add_working(self, working_list):
+        with self._lock:
+            existing = {p["url"]: p for p in self._proxies}
+            for p, l in working_list:
+                existing[p] = {"url": p, "latency": l}
+            self._proxies = sorted(
+                existing.values(), key=lambda x: x["latency"]
+            )
             self.initial_total = len(self._proxies)
             self._cooldowns.clear()
             self.killed_count = 0
@@ -1204,9 +1240,7 @@ def check_cookie_logic(
     else:
         tier = "BASIC"
 
-    is_on_hold = plan_info.get("is_on_hold") or growth_hold.get(
-        "is_on_hold"
-    )
+    is_on_hold = plan_info.get("is_on_hold") or growth_hold.get("is_on_hold")
     if is_on_hold and final_status == "HIT":
         final_status = "ON_HOLD"
 
@@ -1250,9 +1284,7 @@ def check_cookie_logic(
     if not nft_res.get("success"):
         m_tok = re.search(r'"nftoken"\s*:\s*"([^"]+)"', html_text)
         if not m_tok:
-            m_tok = re.search(
-                r"[?&]nftoken=([A-Za-z0-9_\-\.]+)", html_text
-            )
+            m_tok = re.search(r"[?&]nftoken=([A-Za-z0-9_\-\.]+)", html_text)
         if m_tok:
             tok_val = m_tok.group(1)
             nft_res = {
@@ -1370,9 +1402,7 @@ def tv_activate(
         if not cookies:
             continue
 
-        proxy = (
-            proxy_pool.get() if (proxy_pool and proxy_pool.has) else None
-        )
+        proxy = proxy_pool.get() if (proxy_pool and proxy_pool.has) else None
         proxies = parse_proxy(proxy) if proxy else None
 
         try:
