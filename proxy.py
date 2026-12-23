@@ -1,4 +1,4 @@
-"""proxy.py — Proxy parsing, testing against Netflix account pages & rotating ProxyPool."""
+"""proxy.py — Proxy parsing, Netflix-compatible testing & rotating ProxyPool."""
 
 import contextlib
 import random
@@ -19,7 +19,6 @@ except ImportError:
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# Test against the same pages we actually check so dead/blocked proxies are filtered out
 PROXY_TEST_URLS = [
     "https://www.netflix.com/account/membership",
     "https://www.netflix.com/account",
@@ -100,7 +99,7 @@ def _make_test_session():
 
 
 def check_proxy(proxy_str: str):
-    """Returns (ok, msg, latency_ms). Only alive if Netflix account page loads."""
+    """Returns (ok, msg, latency_ms). Alive only if Netflix account page loads."""
     proxy = parse_proxy(proxy_str)
     if not proxy:
         return False, "invalid_format", 0.0
@@ -140,7 +139,7 @@ def check_proxy(proxy_str: str):
 
 def test_proxies_parallel(proxies, progress_cb=None, stop_event=None):
     """Returns list of (proxy, latency_ms) alive.
-    progress_cb(done, total, alive, dead) called after each test."""
+    progress_cb(done, total, alive, dead, last_msg) called after each test."""
     if not proxies:
         return []
 
@@ -148,24 +147,27 @@ def test_proxies_parallel(proxies, progress_cb=None, stop_event=None):
     workers = min(PROXY_TEST_PARALLEL, max(4, total))
     working = []
     lock = threading.Lock()
-    state = {"done": 0, "alive": 0, "dead": 0}
+    state = {"done": 0, "alive": 0, "dead": 0, "last_msg": "starting…"}
 
     def test_one(p):
         if stop_event and stop_event.is_set():
             return None
-        ok, _, elapsed = check_proxy(p)
+        ok, msg, elapsed = check_proxy(p)
         with lock:
             state["done"] += 1
             if ok:
                 state["alive"] += 1
                 working.append((p, elapsed))
+                state["last_msg"] = f"{p} → OK ({elapsed:.0f}ms)"
             else:
                 state["dead"] += 1
+                state["last_msg"] = f"{p} → {msg}"
             if progress_cb:
                 try:
                     progress_cb(
                         state["done"], total,
                         state["alive"], state["dead"],
+                        state["last_msg"],
                     )
                 except Exception:
                     pass
@@ -203,7 +205,6 @@ class ProxyPool:
             self.killed_count = 0
 
     def get(self):
-        """Rotate randomly among currently alive proxies."""
         with self._lock:
             now = time.time()
             alive = [
